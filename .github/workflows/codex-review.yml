@@ -1,0 +1,93 @@
+name: Codex review
+
+# An organization ruleset requires this workflow on pull requests of other repositories.
+# Ruleset workflows ignore `types` and run only on opened, synchronize and reopened.
+# It uses no actions, so it also starts in repositories that allow only selected ones.
+on:
+  pull_request:
+
+permissions:
+  issues: read
+  pull-requests: read
+
+jobs:
+  codex-review:
+    name: Codex review finished
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Wait for Codex
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          # Codex stays silent when it decides not to review a push. When it does review,
+          # it said so within 68 seconds in 710 measured pushes.
+          GRACE: 120
+          LIMIT: 1500
+          QUERY: |
+            query($owner: String!, $repo: String!, $pr: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $pr) {
+                  headRefOid
+                  isDraft
+                  reactions(content: EYES, first: 50) { nodes { user { login } } }
+                  comments(first: 100) { nodes { author { __typename login } body } }
+                }
+              }
+            }
+          # The thumbs-up reaction is not a usable signal: Codex omits it when the security
+          # review failed or covered another commit. The state in its summary comment is.
+          DECIDE: |
+            def codex: "chatgpt-codex-connector";
+            .data.repository.pullRequest
+            | ([.comments.nodes[]
+                | select(.author.__typename == "Bot" and .author.login == codex)
+                | .body
+                | capture("<!-- codex-review-state:v1 (?<state>.*?) -->").state
+                | fromjson] | last // {}) as $state
+            | [$state.code_review, $state.security_review
+                | select(.commit_sha? == $sha)] as $reviews
+            | if .headRefOid != $sha then "superseded"
+              elif .isDraft then "draft"
+              elif any(.reactions.nodes[]; .user.login == codex + "[bot]")
+                or any($reviews[]; .status != "completed" and .status != "failed") then "running"
+              elif ($reviews | length) < 2 and $elapsed < $grace then "waiting"
+              elif $state.code_review.commit_sha? == $sha
+                and $state.code_review.status == "failed" then "failed"
+              elif ($reviews | length) == 0 then "skipped"
+              else "finished"
+              end
+        run: |
+          last=
+          while (( SECONDS < LIMIT )); do
+            verdict=unreachable
+            if snapshot=$(gh api graphql -f query="$QUERY" -f owner="$OWNER" -f repo="$REPO" -F pr="$PR"); then
+              verdict=$(jq -r --arg sha "$SHA" --argjson elapsed "$SECONDS" --argjson grace "$GRACE" "$DECIDE" <<< "$snapshot")
+            fi
+            [[ $verdict == "$last" ]] || echo "${SECONDS}s: $verdict"
+            last=$verdict
+            case $verdict in
+              finished)
+                echo "::notice::Codex finished reviewing ${SHA:0:7}. Its findings, if any, are conversations to resolve before the merge."
+                exit 0 ;;
+              skipped)
+                echo "::notice::Codex did not start a review of ${SHA:0:7} within ${GRACE}s."
+                exit 0 ;;
+              superseded)
+                echo "::notice::${SHA:0:7} is no longer the head. The run for the new head decides."
+                exit 0 ;;
+              draft)
+                echo "::error::Codex does not review drafts. Mark the pull request as ready, then re-run this job."
+                exit 1 ;;
+              failed)
+                echo "::error::The Codex review of ${SHA:0:7} failed. Comment '@codex review', then re-run this job."
+                exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::No verdict after ${LIMIT}s (last state: $last). Re-run this job once Codex finishes."
+          exit 1
